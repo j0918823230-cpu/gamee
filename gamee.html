@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>雙手魔法粒子 & 合奏音效</title>
+    <style>
+        body {
+            margin: 0;
+            background-color: #000;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            color: white;
+            font-family: sans-serif;
+        }
+        canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            transform: scaleX(-1); /* 鏡像翻轉 */
+        }
+        #ui-layer {
+            z-index: 10;
+            text-align: center;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 30px;
+            border-radius: 20px;
+            border: 1px solid #00ffcc;
+            backdrop-filter: blur(5px);
+        }
+        button {
+            padding: 15px 40px;
+            font-size: 20px;
+            background: linear-gradient(45deg, #00ffcc, #00ccff);
+            color: #000;
+            border: none;
+            border-radius: 50px;
+            cursor: pointer;
+            font-weight: bold;
+            box-shadow: 0 0 20px rgba(0, 255, 204, 0.5);
+            transition: 0.3s;
+        }
+        button:hover {
+            transform: scale(1.05);
+            box-shadow: 0 0 30px rgba(0, 255, 204, 0.8);
+            color: white;
+        }
+        #status {
+            margin-top: 15px;
+            color: #aaa;
+            font-size: 14px;
+        }
+        video { display: none; }
+    </style>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <h1>✨ 雙手魔法粒子 & 合奏 ✨</h1>
+        <p>現在支援雙手操作！<br>雙手可發出不同的頻率進行合奏</p>
+        <button id="startBtn">啟動雙重魔法</button>
+        <div id="status">等待啟動...</div>
+    </div>
+
+    <video id="video" playsinline></video>
+    <canvas id="output"></canvas>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script>
+        const videoElement = document.getElementById('video');
+        const canvasElement = document.getElementById('output');
+        const canvasCtx = canvasElement.getContext('2d');
+        const startBtn = document.getElementById('startBtn');
+        const statusText = document.getElementById('status');
+        const uiLayer = document.getElementById('ui-layer');
+
+        let isRunning = false;
+        let audioCtx;
+        
+        // --- 🔊 進階音效系統 (Voice Class) ---
+        // 我們建立一個類別，讓每一隻手都擁有自己獨立的發聲器
+        class MagicVoice {
+            constructor(context) {
+                this.ctx = context;
+                
+                // 振盪器
+                this.osc = this.ctx.createOscillator();
+                this.osc.type = 'sine';
+                
+                // 音量 (Gain)
+                this.gain = this.ctx.createGain();
+                this.gain.gain.value = 0;
+                
+                // 聲道 (Pan)
+                this.panner = this.ctx.createStereoPanner();
+
+                // 連接: Osc -> Gain -> Panner -> Destination
+                this.osc.connect(this.gain);
+                this.gain.connect(this.panner);
+                this.panner.connect(this.ctx.destination);
+                
+                this.osc.start();
+            }
+
+            update(x, y, isActive) {
+                const now = this.ctx.currentTime;
+
+                if (isActive) {
+                    // 有偵測到手：開啟音量
+                    this.gain.gain.setTargetAtTime(0.2, now, 0.1); // 音量稍微調小一點以免兩隻手太吵
+
+                    // 頻率控制 (Y軸): 200Hz ~ 1000Hz
+                    const freq = 1000 - (y * 800);
+                    this.osc.frequency.setTargetAtTime(freq, now, 0.1);
+
+                    // 聲道控制 (X軸): 鏡像後的 X 
+                    // x=0(左) -> pan=-1, x=1(右) -> pan=1
+                    const pan = (1 - x) * 2 - 1;
+                    this.panner.pan.setTargetAtTime(pan, now, 0.1);
+                } else {
+                    // 沒偵測到手：靜音
+                    this.gain.gain.setTargetAtTime(0, now, 0.2);
+                }
+            }
+        }
+
+        let voices = []; // 存放兩隻手的發聲器
+
+        function initAudio() {
+            const AudioContext = window.AudioContext || window.webkitAudioContext;
+            audioCtx = new AudioContext();
+            
+            // 建立兩個發聲器，對應最多兩隻手
+            voices = [new MagicVoice(audioCtx), new MagicVoice(audioCtx)];
+        }
+
+        // --- ✨ 粒子系統 ---
+        let particles = [];
+        const colors = ['#00ffcc', '#00ccff', '#ff00cc', '#ffff00', '#ffffff'];
+
+        class Particle {
+            constructor(x, y) {
+                this.x = x;
+                this.y = y;
+                this.size = Math.random() * 8 + 2;
+                this.speedX = Math.random() * 4 - 2;
+                this.speedY = Math.random() * 4 - 2;
+                this.color = colors[Math.floor(Math.random() * colors.length)];
+                this.life = 100;
+            }
+            update() {
+                this.x += this.speedX;
+                this.y += this.speedY;
+                this.life -= 2.5; // 消失速度稍微加快
+                this.size *= 0.94;
+            }
+            draw() {
+                canvasCtx.fillStyle = this.color;
+                canvasCtx.globalAlpha = this.life / 100;
+                canvasCtx.beginPath();
+                canvasCtx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                canvasCtx.fill();
+                canvasCtx.globalAlpha = 1.0;
+            }
+        }
+
+        function handleParticles() {
+            for (let i = 0; i < particles.length; i++) {
+                particles[i].update();
+                particles[i].draw();
+                if (particles[i].life <= 0) {
+                    particles.splice(i, 1);
+                    i--;
+                }
+            }
+        }
+
+        function spawnParticles(x, y) {
+            for(let i=0; i<4; i++) { 
+                particles.push(new Particle(x, y));
+            }
+        }
+
+        // --- 🖐 MediaPipe 邏輯 ---
+        function onResults(results) {
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            // 用來標記哪一個發聲器被使用了
+            let activeHandsCount = 0;
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                
+                // --- 迴圈遍歷每一隻偵測到的手 ---
+                for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+                    // 最多只處理兩隻手 (因為我們只有兩個發聲器)
+                    if (i >= 2) break; 
+
+                    const landmarks = results.multiHandLandmarks[i];
+                    activeHandsCount++;
+
+                    // 1. 取得食指指尖 (Index 8)
+                    const fingerTip = landmarks[8];
+                    const handX = fingerTip.x * canvasElement.width;
+                    const handY = fingerTip.y * canvasElement.height;
+
+                    // 2. 畫骨架
+                    drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {color: '#00ffcc', lineWidth: 2});
+                    drawLandmarks(canvasCtx, landmarks, {color: '#ff00cc', lineWidth: 1});
+
+                    // 3. 指尖光圈
+                    canvasCtx.beginPath();
+                    canvasCtx.arc(handX, handY, 15, 0, 2 * Math.PI);
+                    canvasCtx.fillStyle = "rgba(255, 255, 255, 0.8)";
+                    canvasCtx.shadowBlur = 20;
+                    canvasCtx.shadowColor = "#00ffcc";
+                    canvasCtx.fill();
+                    canvasCtx.shadowBlur = 0; // 重置陰影
+
+                    // 4. 產生粒子
+                    spawnParticles(handX, handY);
+
+                    // 5. 更新對應的聲音 (第 i 隻手控制第 i 個聲音)
+                    if (audioCtx) {
+                        voices[i].update(fingerTip.x, fingerTip.y, true);
+                    }
+                }
+            }
+
+            // --- 處理沒用到的聲音 ---
+            // 如果只偵測到 1 隻手，要把第 2 個聲音關掉
+            // 如果沒偵測到手，要把 2 個聲音都關掉
+            if (audioCtx) {
+                for (let j = activeHandsCount; j < 2; j++) {
+                    voices[j].update(0, 0, false);
+                }
+            }
+
+            // 更新所有粒子動畫
+            handleParticles();
+
+            canvasCtx.restore();
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 2, // 關鍵修改：允許偵測兩隻手
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        // --- 啟動 ---
+        startBtn.addEventListener('click', async () => {
+            initAudio();
+            uiLayer.style.display = 'none';
+            
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+            
+            const camera = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 1280,
+                height: 720
+            });
+            
+            statusText.innerText = "正在召喚魔法...";
+            await camera.start();
+            isRunning = true;
+        });
+
+        window.addEventListener('resize', () => {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+        });
+    </script>
+</body>
+</html>
